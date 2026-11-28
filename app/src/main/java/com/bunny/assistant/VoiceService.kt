@@ -1,6 +1,8 @@
 package com.bunny.assistant
 
 import android.app.Notification
+import android.media.AudioAttributes
+import android.provider.Settings
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -94,6 +96,12 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
             return
         }
         t.language = Locale("en", "IN")
+        t.setAudioAttributes(
+            AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+        )
         t.setSpeechRate(1.05f)
         t.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) {}
@@ -146,6 +154,8 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            putExtra("android.speech.extra.SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS", 900L)
+            putExtra("android.speech.extra.SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS", 700L)
         }
         try {
             recognizer?.startListening(i)
@@ -203,7 +213,11 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
         if (t.isEmpty()) { scheduleListen(150); return }
 
         val woke = t.contains("bunny")
-        if (!woke && !awake) { scheduleListen(150); return }
+        if (!woke && !awake) {
+            setStatus("Suna: \"$t\" (Bunny nahi bola)")
+            scheduleListen(150)
+            return
+        }
 
         val cmd = t.replace("hey bunny", "").replace("ok bunny", "").replace("bunny", "")
             .trim(' ', ',', '.', '!', '?')
@@ -238,9 +252,14 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
 
         val pkg = match.activityInfo.packageName
         val label = match.loadLabel(pm).toString()
+        if (!Settings.canDrawOverlays(this)) {
+            speak("Boss, app kholne ke liye Bunny app mein Allow opening apps permission do.")
+            return true
+        }
         return try {
             val i = pm.getLaunchIntentForPackage(pkg) ?: return false
             i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            postOpenNotification(label, i)
             startActivity(i)
             speak("Opening $label")
             true
@@ -248,6 +267,25 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
             speak("Sorry Boss, $label nahi khul paaya")
             true
         }
+    }
+
+    private fun postOpenNotification(label: String, launch: Intent) {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.createNotificationChannel(
+            NotificationChannel("bunny_open", "Bunny open app", NotificationManager.IMPORTANCE_HIGH)
+        )
+        val pi = PendingIntent.getActivity(
+            this, 2, launch, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val n = Notification.Builder(this, "bunny_open")
+            .setContentTitle("Open $label")
+            .setContentText("Tap karo agar app apne aap na khule")
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setContentIntent(pi)
+            .setAutoCancel(true)
+            .setTimeoutAfter(15000)
+            .build()
+        nm.notify(2, n)
     }
 
     // ---------- Gemini ----------
@@ -278,27 +316,13 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
             var errorCode = 0
             var errorBody = ""
             try {
-                val body = JSONObject()
-                    .put("systemInstruction",
-                        JSONObject().put("parts", JSONArray().put(JSONObject().put("text", PERSONA))))
-                    .put("contents", history)
-                val c = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
-                    .openConnection() as HttpURLConnection
-                c.requestMethod = "POST"
-                c.connectTimeout = 15000
-                c.readTimeout = 40000
-                c.doOutput = true
-                c.setRequestProperty("Content-Type", "application/json")
-                c.setRequestProperty("x-goog-api-key", key)
-                c.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
-                val code = c.responseCode
-                val stream = if (code in 200..299) c.inputStream else c.errorStream
-                val text = stream?.bufferedReader()?.use { it.readText() } ?: ""
-                if (code in 200..299) {
-                    reply = parseReply(text)
+                var result = post(key, model, fast = true)
+                if (result.first == 400) result = post(key, model, fast = false)
+                if (result.first in 200..299) {
+                    reply = parseReply(result.second)
                 } else {
-                    errorCode = code
-                    errorBody = text
+                    errorCode = result.first
+                    errorBody = result.second
                 }
             } catch (e: Exception) {
                 errorCode = -1
@@ -318,6 +342,30 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
                 }
             }
         }
+    }
+
+    private fun post(key: String, model: String, fast: Boolean): Pair<Int, String> {
+        val body = JSONObject()
+            .put("systemInstruction",
+                JSONObject().put("parts", JSONArray().put(JSONObject().put("text", PERSONA))))
+            .put("contents", history)
+        if (fast) {
+            body.put("generationConfig", JSONObject()
+                .put("maxOutputTokens", 200)
+                .put("thinkingConfig", JSONObject().put("thinkingBudget", 0)))
+        }
+        val c = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
+            .openConnection() as HttpURLConnection
+        c.requestMethod = "POST"
+        c.connectTimeout = 15000
+        c.readTimeout = 40000
+        c.doOutput = true
+        c.setRequestProperty("Content-Type", "application/json")
+        c.setRequestProperty("x-goog-api-key", key)
+        c.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+        val code = c.responseCode
+        val stream = if (code in 200..299) c.inputStream else c.errorStream
+        return Pair(code, stream?.bufferedReader()?.use { it.readText() } ?: "")
     }
 
     private fun parseReply(json: String): String? {
