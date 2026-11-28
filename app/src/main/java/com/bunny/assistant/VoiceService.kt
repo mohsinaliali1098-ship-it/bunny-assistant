@@ -2,6 +2,12 @@ package com.bunny.assistant
 
 import android.app.Notification
 import android.media.AudioAttributes
+import android.media.AudioManager
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.net.Uri
+import java.text.SimpleDateFormat
+import java.util.Date
 import android.provider.Settings
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -233,8 +239,69 @@ class VoiceService : Service(), TextToSpeech.OnInitListener {
 
     private fun process(cmd: String) {
         setStatus("Aapne kaha: $cmd")
+        if (tryLocal(cmd)) return
         if (tryOpenApp(cmd)) return
         ask(cmd)
+    }
+
+    // Instant commands: no internet / no Gemini wait
+    private fun tryLocal(cmd: String): Boolean {
+        val c = cmd.lowercase(Locale.ROOT)
+
+        if (Regex("(what'?s? the time|what time|time kya|kitne baje|time batao|current time|samay)").containsMatchIn(c)) {
+            speak("Boss, abhi " + SimpleDateFormat("h:mm a", Locale.US).format(Date()) + " baje hain.")
+            return true
+        }
+        if (Regex("(today'?s? date|what'?s? the date|aaj ki date|aaj kya date|what day)").containsMatchIn(c)) {
+            speak("Aaj " + SimpleDateFormat("EEEE, d MMMM", Locale.US).format(Date()) + " hai, Boss.")
+            return true
+        }
+        if (Regex("(torch|flashlight|flash light)").containsMatchIn(c)) {
+            val on = !Regex("(off|band|bujha)").containsMatchIn(c)
+            return try {
+                val cm = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+                val id = cm.cameraIdList.firstOrNull {
+                    cm.getCameraCharacteristics(it).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                }
+                if (id == null) { speak("Boss, is phone mein torch nahi mili."); true }
+                else { cm.setTorchMode(id, on); speak(if (on) "Torch on." else "Torch off."); true }
+            } catch (e: Exception) {
+                speak("Sorry Boss, torch nahi chali."); true
+            }
+        }
+        if (Regex("(volume up|increase volume|volume badhao|volume zyada|awaaz badhao)").containsMatchIn(c)) {
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, 0)
+            am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, 0)
+            speak("Volume badha diya.")
+            return true
+        }
+        if (Regex("(volume down|decrease volume|volume kam|awaaz kam)").containsMatchIn(c)) {
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, 0)
+            am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, 0)
+            speak("Volume kam kar diya.")
+            return true
+        }
+        val yt = Regex("^(?:play|search)\\s+(.+?)\\s+(?:on|in)\\s+youtube$").find(c)?.groupValues?.get(1)
+            ?: Regex("^youtube (?:par|pe|search)\\s+(.+?)(?:\\s+(?:chalao|search karo|dikhao))?$").find(c)?.groupValues?.get(1)
+        if (yt != null) {
+            if (!Settings.canDrawOverlays(this)) {
+                speak("Boss, Bunny app mein Allow opening apps permission do.")
+                return true
+            }
+            return try {
+                val i = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/results?search_query=" + Uri.encode(yt)))
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                postOpenNotification("YouTube: $yt", i)
+                startActivity(i)
+                speak("YouTube par $yt dhoondh raha hoon.")
+                true
+            } catch (e: Exception) {
+                speak("Sorry Boss, YouTube nahi khul paaya."); true
+            }
+        }
+        return false
     }
 
     private fun tryOpenApp(cmd: String): Boolean {
